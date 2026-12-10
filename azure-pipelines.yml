@@ -1,3 +1,8 @@
+# inventory-api CI/CD
+#   Stage 1  SecretScan  - gitleaks scans the full git history. Any finding fails the run.
+#   Stage 2  Build       - runs only if Stage 1 passes.
+#   Stage 3  Deploy      - pulls secrets from Azure Key Vault and smoke-tests the app (main only).
+
 trigger:
   branches:
     include: [ main ]
@@ -8,6 +13,8 @@ pr:
 
 variables:
   GITLEAKS_VERSION: '8.30.1'
+  appRoot: 'inventory-api'                     # folder that holds the application in this repo
+  reportPath: '$(Build.ArtifactStagingDirectory)/gitleaks-report.json'
   # --- set these two before enabling Stage 3 ---
   azureServiceConnection: 'sc-inventory-api'   # Azure Resource Manager service connection name
   keyVaultName: 'kv-inventory-demo'            # Key Vault name (not the URL)
@@ -32,37 +39,52 @@ stages:
         INSTALL_DIR="$(Agent.ToolsDirectory)/gitleaks/$(GITLEAKS_VERSION)"
         if [ ! -x "$INSTALL_DIR/gitleaks" ]; then
           GITLEAKS_VERSION="$(GITLEAKS_VERSION)" INSTALL_DIR="$INSTALL_DIR" \
-            bash inventory-api/scripts/install-gitleaks.sh
+            bash "$(appRoot)/scripts/install-gitleaks.sh"
         fi
         echo "##vso[task.prependpath]$INSTALL_DIR"
       displayName: 'Install gitleaks $(GITLEAKS_VERSION)'
 
     - bash: |
         set -uo pipefail
-        ARGS=(git . --config .gitleaks.toml --redact --verbose --no-banner
-              --report-format json
-              --report-path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
-              --exit-code 1)
-        if [ -f gitleaks-baseline.json ]; then
+        CONFIG="$(appRoot)/.gitleaks.toml"
+        BASELINE="$(appRoot)/gitleaks-baseline.json"
+        REPORT="$(reportPath)"
+
+        if [ ! -f "$CONFIG" ]; then
+          echo "##vso[task.logissue type=error]gitleaks config not found at $CONFIG"
+          exit 2
+        fi
+
+        # Scan the whole repository (all folders, all commits)
+        ARGS=(git . --config "$CONFIG" --redact --verbose --no-banner
+              --report-format json --report-path "$REPORT" --exit-code 1)
+        if [ -f "$BASELINE" ]; then
           echo "Baseline found - previously accepted findings will be ignored."
-          ARGS+=(--baseline-path gitleaks-baseline.json)
+          ARGS+=(--baseline-path "$BASELINE")
         fi
 
         gitleaks "${ARGS[@]}"
         RC=$?
 
-        if [ $RC -ne 0 ]; then
-          COUNT=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" \
-                  "$(Build.ArtifactStagingDirectory)/gitleaks-report.json" 2>/dev/null || echo "?")
+        if [ -f "$REPORT" ]; then
+          echo "##vso[task.setvariable variable=reportExists]true"
+        fi
+
+        if [ $RC -eq 0 ]; then
+          echo "No secrets detected."
+        elif [ -f "$REPORT" ]; then
+          COUNT=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" "$REPORT" 2>/dev/null || echo "?")
           echo "##vso[task.logissue type=error]gitleaks found ${COUNT} secret(s). Pipeline stopped. See artifact 'gitleaks-report'."
           exit 1
+        else
+          echo "##vso[task.logissue type=error]gitleaks did not complete (exit code $RC). See the log above."
+          exit $RC
         fi
-        echo "No secrets detected."
       displayName: 'Run gitleaks (fail on findings)'
 
     - task: PublishPipelineArtifact@1
       displayName: 'Publish gitleaks report'
-      condition: succeededOrFailed()
+      condition: and(succeededOrFailed(), eq(variables['reportExists'], 'true'))
       inputs:
-        targetPath: '$(Build.ArtifactStagingDirectory)/gitleaks-report.json'
+        targetPath: '$(reportPath)'
         artifact: 'gitleaks-report'

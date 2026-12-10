@@ -32,7 +32,7 @@ stages:
         INSTALL_DIR="$(Agent.ToolsDirectory)/gitleaks/$(GITLEAKS_VERSION)"
         if [ ! -x "$INSTALL_DIR/gitleaks" ]; then
           GITLEAKS_VERSION="$(GITLEAKS_VERSION)" INSTALL_DIR="$INSTALL_DIR" \
-            bash scripts/install-gitleaks.sh
+            bash inventory-api/scripts/install-gitleaks.sh
         fi
         echo "##vso[task.prependpath]$INSTALL_DIR"
       displayName: 'Install gitleaks $(GITLEAKS_VERSION)'

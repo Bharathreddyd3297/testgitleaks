@@ -1,0 +1,141 @@
+# inventory-api CI/CD
+#   Stage 1  SecretScan  - gitleaks scans the full git history. Any finding fails the run.
+#   Stage 2  Build       - runs only if Stage 1 passes.
+#   Stage 3  Deploy      - pulls secrets from Azure Key Vault and smoke-tests the app (main only).
+
+trigger:
+  branches:
+    include: [ main ]
+
+pr:
+  branches:
+    include: [ main ]
+
+variables:
+  GITLEAKS_VERSION: '8.30.1'
+  # --- set these two before enabling Stage 3 ---
+  azureServiceConnection: 'sc-inventory-api'   # Azure Resource Manager service connection name
+  keyVaultName: 'kv-inventory-demo'            # Key Vault name (not the URL)
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+# ---------------------------------------------------------------------
+- stage: SecretScan
+  displayName: 'Stage 1 - Secret scan (gitleaks)'
+  jobs:
+  - job: Gitleaks
+    displayName: 'Scan repository history'
+    steps:
+    - checkout: self
+      fetchDepth: 0          # full history: secrets in old commits must be found too
+      clean: true
+
+    - bash: |
+        set -euo pipefail
+        INSTALL_DIR="$(Agent.ToolsDirectory)/gitleaks/$(GITLEAKS_VERSION)"
+        if [ ! -x "$INSTALL_DIR/gitleaks" ]; then
+          GITLEAKS_VERSION="$(GITLEAKS_VERSION)" INSTALL_DIR="$INSTALL_DIR" \
+            bash scripts/install-gitleaks.sh
+        fi
+        echo "##vso[task.prependpath]$INSTALL_DIR"
+      displayName: 'Install gitleaks $(GITLEAKS_VERSION)'
+
+    - bash: |
+        set -uo pipefail
+        ARGS=(git . --config .gitleaks.toml --redact --verbose --no-banner
+              --report-format json
+              --report-path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
+              --exit-code 1)
+        if [ -f gitleaks-baseline.json ]; then
+          echo "Baseline found - previously accepted findings will be ignored."
+          ARGS+=(--baseline-path gitleaks-baseline.json)
+        fi
+
+        gitleaks "${ARGS[@]}"
+        RC=$?
+
+        if [ $RC -ne 0 ]; then
+          COUNT=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" \
+                  "$(Build.ArtifactStagingDirectory)/gitleaks-report.json" 2>/dev/null || echo "?")
+          echo "##vso[task.logissue type=error]gitleaks found ${COUNT} secret(s). Pipeline stopped. See artifact 'gitleaks-report'."
+          exit 1
+        fi
+        echo "No secrets detected."
+      displayName: 'Run gitleaks (fail on findings)'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish gitleaks report'
+      condition: succeededOrFailed()
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/gitleaks-report.json'
+        artifact: 'gitleaks-report'
+
+# ---------------------------------------------------------------------
+- stage: Build
+  displayName: 'Stage 2 - Build'
+  dependsOn: SecretScan
+  condition: succeeded()
+  jobs:
+  - job: Build
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+
+    - bash: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        pip install -r app/requirements.txt
+        python -m py_compile app/*.py
+      displayName: 'Install dependencies and compile'
+
+    - task: PublishPipelineArtifact@1
+      inputs:
+        targetPath: 'app'
+        artifact: 'app'
+
+# ---------------------------------------------------------------------
+- stage: Deploy
+  displayName: 'Stage 3 - Deploy with Key Vault secrets'
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: SmokeTest
+    steps:
+    - checkout: none
+
+    - download: current
+      artifact: app
+
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+
+    - task: AzureKeyVault@2
+      displayName: 'Fetch secrets from $(keyVaultName)'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        KeyVaultName: '$(keyVaultName)'
+        SecretsFilter: 'db-password,aws-access-key-id,aws-secret-access-key,stripe-api-key,github-token,slack-webhook-url,jwt-signing-key'
+        RunAsPreJob: false
+
+    - bash: |
+        set -euo pipefail
+        cd "$(Pipeline.Workspace)/app"
+        pip install -r requirements.txt
+        python app.py > app.log 2>&1 &
+        sleep 5
+        RESPONSE=$(curl -sSf http://127.0.0.1:5000/health)
+        echo "Health: $RESPONSE"
+        echo "$RESPONSE" | grep -q '"secrets_loaded":true'
+      displayName: 'Start app and smoke test'
+      env:   # Key Vault secrets are secret variables: they must be mapped explicitly
+        DB_PASSWORD: $(db-password)
+        AWS_ACCESS_KEY_ID: $(aws-access-key-id)
+        AWS_SECRET_ACCESS_KEY: $(aws-secret-access-key)
+        STRIPE_API_KEY: $(stripe-api-key)
+        GITHUB_TOKEN: $(github-token)
+        SLACK_WEBHOOK_URL: $(slack-webhook-url)
+        JWT_SIGNING_KEY: $(jwt-signing-key)

@@ -1,0 +1,31 @@
+# Gitleaks configuration for inventory-api
+# Starts from the built-in rule set and adds organisation-specific rules.
+
+title = "inventory-api gitleaks config"
+
+[extend]
+useDefault = true
+
+# Custom rule: passwords embedded in database connection URLs
+# (not covered by the default rule set)
+[[rules]]
+id = "database-url-password"
+description = "Password embedded in a database connection URL"
+regex = '''(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|sqlserver)://[^:\s/]+:([^@\s]+)@'''
+secretGroup = 1
+keywords = ["postgres", "mysql", "mariadb", "mongodb", "sqlserver"]
+
+# Custom rule: Azure Storage account keys inside connection strings
+[[rules]]
+id = "azure-storage-account-key"
+description = "Azure Storage account key in a connection string"
+regex = '''(?i)AccountKey=([A-Za-z0-9+/]{86}==)'''
+secretGroup = 1
+keywords = ["accountkey"]
+
+[allowlist]
+description = "Paths that never contain real secrets"
+paths = [
+  '''(^|/)gitleaks-report\.json$''',
+  '''(^|/)gitleaks-baseline\.json$''',
+]
